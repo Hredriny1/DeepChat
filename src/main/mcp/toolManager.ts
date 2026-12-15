@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import logger from '@shared/logger'
 import {
   TOOL_EXECUTION,
@@ -1013,6 +1014,12 @@ export class ToolManager {
       }
       const targetClient = await this.resolveToolClient(targetInfo, access?.signal)
       access?.signal?.throwIfAborted()
+      // Starting an on-demand server invalidates the registry before the first call.
+      // Rebuild the targets before dispatch, without replaying any tool invocation.
+      if (targetInfo.catalogBacked && !this.toolNameToTargetMap) {
+        await this.getAllToolDefinitions(undefined, { signal: access?.signal })
+        access?.signal?.throwIfAborted()
+      }
       const preparedArgs = await this.prepareToolArguments(
         targetClient,
         originalName,
@@ -1043,7 +1050,13 @@ export class ToolManager {
         finalMismatch ||
         !currentTarget ||
         !currentConfig ||
-        (access?.expectedTarget && this.serverManager.getClient(toolServerName) !== targetClient)
+        (targetInfo.catalogBacked &&
+          (!currentTarget.catalogBacked ||
+            currentTarget.serverName !== toolServerName ||
+            currentTarget.catalogTool !== targetInfo.catalogTool ||
+            !this.pluginOwnership.isServerAvailable(toolServerName))) ||
+        ((access?.expectedTarget || targetInfo.catalogBacked) &&
+          this.serverManager.getClient(toolServerName) !== targetClient)
       ) {
         return this.createTargetChangedResponse(
           toolCall.id,
@@ -1088,14 +1101,21 @@ export class ToolManager {
         previewStarted = true
       }
 
-      const result = access?.signal
-        ? await targetClient.callTool(originalName, preparedArgs.args, {
-            signal: access.signal,
-            toolDefinition: currentTarget.catalogTool
-          })
-        : await targetClient.callTool(originalName, preparedArgs.args, {
-            toolDefinition: currentTarget.catalogTool
-          })
+      // Bind a macOS observation to its originating turn outside model-controlled arguments.
+      const computerUseScope =
+        process.platform === 'darwin' &&
+        ownerPluginId === CUA_PLUGIN_ID &&
+        toolCall.conversationId &&
+        access?.runId
+          ? createHash('sha256')
+              .update(JSON.stringify([toolCall.conversationId, access.runId]))
+              .digest('hex')
+          : undefined
+      const result = await targetClient.callTool(originalName, preparedArgs.args, {
+        ...(access?.signal ? { signal: access.signal } : {}),
+        ...(computerUseScope ? { computerUseScope } : {}),
+        toolDefinition: currentTarget.catalogTool
+      })
       const formattedResponse = this.formatToolResponse(toolCall.id, result)
       const mcpResult = currentTarget.catalogTool
         ? createPersistedMcpToolResult({
@@ -1134,6 +1154,7 @@ export class ToolManager {
 
         this.scheduleComputerUsePreviewAfterClick({
           client: targetClient,
+          computerUseScope,
           toolCall,
           toolName: originalName,
           args: preparedArgs.args,
@@ -1312,6 +1333,7 @@ export class ToolManager {
 
   private scheduleComputerUsePreviewAfterClick(input: {
     client: McpClient
+    computerUseScope?: string
     toolCall: MCPToolCall
     toolName: string
     args: Record<string, unknown>
@@ -1322,7 +1344,6 @@ export class ToolManager {
     if (
       input.toolName !== 'click' ||
       input.response.isError === true ||
-      resolvePluginToolPolicy(input.client.serverName, 'get_window_state').decision !== 'allow' ||
       !this.computerUsePreviewObserver?.shouldCaptureAfterClick
     ) {
       return
@@ -1332,6 +1353,17 @@ export class ToolManager {
     const pid = this.readPositiveIntegerArg(input.args.pid)
     const windowId = this.readPositiveIntegerArg(input.args.window_id)
     if (!clickCall || pid == null || windowId == null) {
+      return
+    }
+    // Private preview snapshots require get_window_state to be allowed, unless reusing an image
+    // already returned by an approved click with include_screenshot: true.
+    const policy = resolvePluginToolPolicy(input.client.serverName, 'get_window_state')
+    const scope = input.computerUseScope
+    const reuseApprovedImage =
+      Boolean(scope) &&
+      input.args.include_screenshot === true &&
+      this.hasInlineImageContent(input.response)
+    if (policy.decision !== 'allow' && !(reuseApprovedImage && policy.decision !== 'deny')) {
       return
     }
 
@@ -1354,16 +1386,39 @@ export class ToolManager {
       toolName: 'get_window_state',
       args: {
         pid,
-        window_id: windowId
+        window_id: windowId,
+        ...(scope ? { include_screenshot: true } : {})
       }
     }
-    void this.captureComputerUsePreviewSnapshot(input.client, snapshotCall, input.signal)
+    if (reuseApprovedImage) {
+      if (!input.signal?.aborted) {
+        this.notifyComputerUsePreview('started', snapshotCall)
+        this.notifyComputerUsePreview('completed', snapshotCall, input.response)
+      }
+      return
+    }
+    void this.captureComputerUsePreviewSnapshot(input.client, snapshotCall, input.signal, scope)
+  }
+
+  private hasInlineImageContent(response: MCPToolResponse): boolean {
+    return (
+      Array.isArray(response.content) &&
+      response.content.some(
+        (item) =>
+          item.type === 'image' &&
+          typeof item.data === 'string' &&
+          item.data.length > 0 &&
+          typeof item.mimeType === 'string' &&
+          item.mimeType.startsWith('image/')
+      )
+    )
   }
 
   private async captureComputerUsePreviewSnapshot(
     client: McpClient,
     call: ComputerUsePreviewCall,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    computerUseScope?: string
   ): Promise<void> {
     let started = false
     try {
@@ -1378,9 +1433,13 @@ export class ToolManager {
         this.getCatalogTool(client.serverName, 'get_window_state'),
         signal
       )
-      const result = signal
-        ? await client.callTool('get_window_state', call.args, { signal })
-        : await client.callTool('get_window_state', call.args)
+      const result =
+        signal || computerUseScope
+          ? await client.callTool('get_window_state', call.args, {
+              ...(signal ? { signal } : {}),
+              ...(computerUseScope ? { computerUseScope, computerUsePreview: true } : {})
+            })
+          : await client.callTool('get_window_state', call.args)
       signal?.throwIfAborted()
       this.notifyComputerUsePreview(
         'completed',

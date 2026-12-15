@@ -1,0 +1,195 @@
+import AppKit
+
+/// The Electron plugin starts exactly one stdio peer. Keep input on the main run loop and interrupt monitoring on its own run loop.
+@main
+@MainActor
+final class ComputerUse {
+  private static let version = "1.0.0"
+  private let tools = ComputerTools()
+  private var initialized = false
+  private var active: (id: NSObject, task: Task<Void, Never>, preview: Bool)?
+  private var closing = false
+
+  private static func write(_ object: JSON) {
+    guard var data = try? JSONSerialization.data(withJSONObject: object, options: [.withoutEscapingSlashes])
+    else { exit(1) }
+    data.append(10)
+    do { try FileHandle.standardOutput.write(contentsOf: data) } catch { exit(1) }
+  }
+
+  static func main() {
+    signal(SIGPIPE, SIG_IGN)
+    switch Array(CommandLine.arguments.dropFirst()) {
+    case ["--version"]:
+      print("DeepChat Computer Use \(version)")
+    case ["dump-docs", "--type", "mcp", "--pretty"]:
+      write(["version": version, "tools": InputRequest.Action.allCases.map { $0.descriptor(live: false) }])
+    case ["mcp", "--embedded"]:
+      guard ProcessInfo.processInfo.environment["DEEPCHAT_PLUGIN_ID"] == "com.deepchat.plugins.cua"
+      else { exit(64) }
+      NSApplication.shared.setActivationPolicy(.prohibited)
+      let server = ComputerUse()
+      DispatchQueue.global().async {
+        while let line = readLine() {
+          DispatchQueue.main.sync { server.receive(line) }
+        }
+        DispatchQueue.main.async {
+          server.closing = true
+          guard let active = server.active else { exit(0) }
+          active.task.cancel()
+        }
+      }
+      NSApplication.shared.run()
+    default: exit(64)
+    }
+  }
+
+  private static func validRequestID(_ value: Any?) -> NSObject? {
+    if let string = value as? NSString { return string }
+    if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() { return number }
+    return nil
+  }
+
+  static func extractRequestID(from line: String) -> NSObject? {
+    let bytes = Array(line.utf8)
+    var index = 0
+    func skipWhitespace() {
+      while index < bytes.count, [0x20, 0x09, 0x0A, 0x0D].contains(bytes[index]) { index += 1 }
+    }
+    func readStringRange() -> Range<Int>? {
+      guard index < bytes.count, bytes[index] == 0x22 else { return nil }
+      let start = index
+      index += 1
+      while index < bytes.count {
+        if bytes[index] == 0x5C { index += 2; continue }
+        if bytes[index] == 0x22 { index += 1; return start..<index }
+        index += 1
+      }
+      return nil
+    }
+    skipWhitespace()
+    guard index < bytes.count, bytes[index] == 0x7B else { return nil }
+    index += 1
+    var depth = 1
+    var expectingKey = true
+    while index < bytes.count, depth > 0 {
+      skipWhitespace()
+      guard index < bytes.count else { break }
+      let byte = bytes[index]
+      if depth == 1, expectingKey {
+        if byte == 0x7D { return nil }
+        guard let keyRange = readStringRange() else { return nil }
+        skipWhitespace()
+        guard index < bytes.count, bytes[index] == 0x3A else { return nil }
+        index += 1
+        skipWhitespace()
+        expectingKey = false
+        let isID = keyRange.count == 4 && bytes[keyRange.lowerBound + 1] == 0x69 && bytes[keyRange.lowerBound + 2] == 0x64
+        if isID {
+          guard index < bytes.count else { return nil }
+          let valueStart = index
+          if bytes[index] == 0x22 {
+            guard let valueRange = readStringRange(), valueRange.count <= 256 else { return nil }
+            let fragment = try? JSONSerialization.jsonObject(
+              with: Data(bytes[valueRange]), options: .fragmentsAllowed)
+            return validRequestID(fragment)
+          }
+          while index < bytes.count, ![0x2C, 0x7D, 0x20, 0x09, 0x0A, 0x0D].contains(bytes[index]) {
+            index += 1
+          }
+          guard index > valueStart, index - valueStart <= 64 else { return nil }
+          let fragment = try? JSONSerialization.jsonObject(
+            with: Data(bytes[valueStart..<index]), options: .fragmentsAllowed)
+          return validRequestID(fragment)
+        }
+        continue
+      }
+      if byte == 0x22 {
+        guard readStringRange() != nil else { return nil }
+      } else if byte == 0x7B || byte == 0x5B {
+        depth += 1
+        index += 1
+      } else if byte == 0x7D || byte == 0x5D {
+        depth -= 1
+        index += 1
+      } else if byte == 0x2C, depth == 1 {
+        expectingKey = true
+        index += 1
+      } else {
+        index += 1
+      }
+    }
+    return nil
+  }
+
+  private func receive(_ line: String) {
+    if line.utf8.count > 65536 {
+      Self.write(["jsonrpc": "2.0", "id": Self.extractRequestID(from: line) ?? NSNull(),
+        "error": ["code": -32600, "message": "Request exceeds maximum size"] as JSON])
+      return
+    }
+    guard let message = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? JSON else {
+      Self.write(["jsonrpc": "2.0", "id": NSNull(),
+        "error": ["code": -32600, "message": "Invalid request"] as JSON])
+      return
+    }
+    guard message["jsonrpc"] as? String == "2.0", let method = message["method"] as? String else {
+      Self.write(["jsonrpc": "2.0", "id": Self.validRequestID(message["id"]) ?? NSNull(),
+        "error": ["code": -32600, "message": "Invalid request"] as JSON])
+      return
+    }
+    let params = message["params"] as? JSON ?? [:]
+    guard let id = Self.validRequestID(message["id"]) else {
+      if method == "notifications/cancelled", let active, active.id.isEqual(params["requestId"]) {
+        active.task.cancel()
+      }
+      return
+    }
+    func reply(_ result: JSON) {
+      Self.write(["jsonrpc": "2.0", "id": id, "result": result])
+    }
+    func fail(_ code: Int, _ reason: String) {
+      Self.write(["jsonrpc": "2.0", "id": id, "error": ["code": code, "message": reason] as JSON])
+    }
+    switch method {
+    case "initialize" where !initialized:
+      initialized = true
+      reply(["protocolVersion": "2025-06-18", "capabilities": ["tools": JSON()],
+        "serverInfo": ["name": "deepchat-computer-use", "version": Self.version]])
+    case "ping": reply([:])
+    case "tools/list" where initialized:
+      reply(["tools": InputRequest.Action.allCases.map { $0.descriptor(live: true) }])
+    case "tools/call" where initialized:
+      let preview = params["name"] as? String == InputRequest.Action.observe.rawValue &&
+        (params["_meta"] as? JSON)?["deepchat.dev/preview"] as? Bool == true
+      let previous = active
+      if let previous {
+        guard previous.preview, !preview, previous.id != id else { return fail(-32000, "Computer Use is busy") }
+        previous.task.cancel()
+      }
+      active = (id, Task {
+        await previous?.task.value
+        defer {
+          if active?.id == id {
+            active = nil
+            if closing { exit(0) }
+          }
+        }
+        do {
+          let result = try await tools.call(params)
+          // A cancelled follow-up capture cannot undo an already posted action.
+          if (result["structuredContent"] as? JSON)?["delivery"] == nil { try Task.checkCancellation() }
+          reply(result)
+        } catch {
+          let cleanup = error as? IncompleteInputCleanup
+          let cause = cleanup?.cause ?? error
+          let code = Task.isCancelled ? "interrupted" : (cause as? ComputerUseError)?.rawValue ?? "unavailable"
+          let warning = cleanup == nil ? "" : " Input cleanup incomplete. A key or mouse button may still be pressed."
+          reply(["isError": true, "content": [["type": "text",
+            "text": "Computer Use failed (\(code)).\(warning) Verify state before any further input."]]])
+        }
+      }, preview)
+    default: fail(-32601, "Unsupported method")
+    }
+  }
+}

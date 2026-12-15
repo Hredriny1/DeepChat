@@ -1,19 +1,17 @@
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { execFileSync } from 'node:child_process'
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-const childProcessMocks = vi.hoisted(() => ({
-  execFile: vi.fn(),
-  execFileSync: vi.fn(),
-  spawnSync: vi.fn(() => ({ status: 0 }))
-}))
+vi.unmock('fs')
+vi.unmock('node:fs')
+vi.unmock('path')
+vi.unmock('node:path')
 
-vi.mock('node:child_process', () => ({
-  execFile: childProcessMocks.execFile,
-  execFileSync: childProcessMocks.execFileSync,
-  spawnSync: childProcessMocks.spawnSync
-}))
+import { Client } from '@modelcontextprotocol/client'
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio'
+import { parsePluginToolCatalogJson } from '@/plugin/toolCatalog'
 
 async function loadBuildRuntime() {
   return (await import('../../../scripts/build-cua-plugin-runtime.mjs')) as {
@@ -48,7 +46,7 @@ async function loadBuildRuntime() {
       executable: string,
       outputPath: string,
       expectedVersion: string,
-      options: {
+      options?: {
         readCommand: (
           command: string,
           args: string[],
@@ -59,25 +57,14 @@ async function loadBuildRuntime() {
       version: string
       tools: Array<{ name: string }>
     }>
-    stageDarwinRuntime: (extractDir: string, runtimeDir: string) => Promise<void>
+    buildDarwinRuntime: (outputDir: string, arch: string) => Promise<string>
+    validateCachedDarwinDevRuntime: (options?: {
+      targetPluginDir?: string
+      targetArch?: string
+      purpose?: string
+    }) => Promise<{ target: string }>
     stageWindowsRuntime: (extractDir: string, runtimeDir: string) => Promise<void>
   }
-}
-
-function infoPlist() {
-  return `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-  <dict>
-    <key>CFBundleIdentifier</key>
-    <string>com.trycua.driver</string>
-    <key>CFBundleName</key>
-    <string>CuaDriver</string>
-    <key>CFBundleExecutable</key>
-    <string>cua-driver</string>
-  </dict>
-</plist>
-`
 }
 
 describe('build-cua-plugin-runtime', () => {
@@ -85,7 +72,6 @@ describe('build-cua-plugin-runtime', () => {
 
   beforeEach(async () => {
     vi.resetModules()
-    childProcessMocks.execFileSync.mockReset()
     tempRoot = await mkdtemp(path.join(os.tmpdir(), 'deepchat-cua-build-test-'))
   })
 
@@ -93,56 +79,144 @@ describe('build-cua-plugin-runtime', () => {
     await rm(tempRoot, { recursive: true, force: true })
   })
 
-  it('rebrands the upstream macOS CUA app bundle before signing', async () => {
-    const {
-      darwinHelperAppDirName,
-      darwinHelperBinaryName,
-      darwinHelperBundleIdentifier,
-      stageDarwinRuntime
-    } = await loadBuildRuntime()
-    const extractDir = path.join(tempRoot, 'extract')
-    const runtimeDir = path.join(tempRoot, 'runtime')
-    const sourceApp = path.join(extractDir, 'nested', 'CuaDriver.app')
-    const sourceExecutable = path.join(sourceApp, 'Contents', 'MacOS', 'cua-driver')
-    const sourceThemeAuthoringExecutable = path.join(
-      sourceApp,
-      'Contents',
-      'MacOS',
-      'cua-cursor-theme'
-    )
+  it.runIf(process.platform === 'darwin')(
+    'builds a matching macOS catalog and rejects unbound or stale input over stdio',
+    async () => {
+      const runtime = await loadBuildRuntime()
+      const version = await runtime.buildDarwinRuntime(tempRoot, process.arch)
+      const contents = path.join(tempRoot, runtime.darwinHelperAppDirName, 'Contents')
+      const command = path.join(contents, 'MacOS', runtime.darwinHelperBinaryName)
+      const plist = await readFile(path.join(contents, 'Info.plist'), 'utf8')
+      expect(plist).toContain(runtime.darwinHelperBundleIdentifier)
+      expect(plist).toContain('<key>LSMinimumSystemVersion</key><string>14.0</string>')
+      const catalogPath = path.join(tempRoot, 'tool-catalog.json')
+      await runtime.generateCuaToolCatalog(command, catalogPath, version)
+      const catalog = parsePluginToolCatalogJson(await readFile(catalogPath, 'utf8'), catalogPath)
+      const client = new Client({ name: 'deepchat-test', version: '1' })
+      try {
+        await client.connect(new StdioClientTransport({
+          command,
+          args: ['mcp', '--embedded'],
+          env: { DEEPCHAT_PLUGIN_ID: 'com.deepchat.plugins.cua' }
+        }))
+        expect((await client.listTools()).tools).toEqual(catalog.tools)
+        const check = await client.callTool({ name: 'check_permissions', arguments: { prompt: false } })
+        expect(check.structuredContent).toMatchObject({
+          accessibility: expect.any(Boolean),
+          screen_recording: expect.any(Boolean),
+          input_monitoring: expect.any(Boolean)
+        })
+        const click = {
+          name: 'click',
+          arguments: { pid: 1, window_id: 2, x: 10, y: 10, snapshot_id: 's00000000' }
+        }
+        const scope = { 'deepchat.dev/scope': '0'.repeat(64) }
+        expect(await client.callTool(click)).toMatchObject({
+          isError: true, content: [{ text: expect.stringContaining('(invalid)') }]
+        })
+        expect(await client.callTool({ ...click, _meta: scope })).toMatchObject({
+          isError: true, content: [{ text: expect.stringContaining('(changed)') }]
+        })
+        expect(await client.callTool({
+          ...click, arguments: { ...click.arguments, _meta: scope }
+        })).toMatchObject({ isError: true })
+        await expect(
+          client.callTool({
+            name: 'type_text',
+            arguments: {
+              pid: 1,
+              window_id: 2,
+              snapshot_id: 's00000000',
+              text: 'a'.repeat(70_000)
+            },
+            _meta: scope
+          })
+        ).rejects.toMatchObject({
+          code: -32600,
+          message: expect.stringContaining('Request exceeds maximum size')
+        })
+      } finally {
+        await client.close()
+      }
+    },
+    90000
+  )
 
-    await mkdir(path.dirname(sourceExecutable), { recursive: true })
-    await mkdir(path.join(sourceApp, 'Contents', '_CodeSignature'), { recursive: true })
-    await writeFile(path.join(sourceApp, 'Contents', 'Info.plist'), infoPlist())
-    await writeFile(path.join(sourceApp, 'Contents', 'CodeResources'), 'legacy')
-    await writeFile(path.join(sourceApp, 'Contents', '_CodeSignature', 'CodeResources'), 'signed')
-    await writeFile(sourceExecutable, 'driver')
-    await writeFile(sourceThemeAuthoringExecutable, 'theme-authoring-tool')
-    await chmod(sourceExecutable, 0o755)
-    await chmod(sourceThemeAuthoringExecutable, 0o755)
+  it.runIf(process.platform === 'darwin')(
+    'rebuilds cached darwin --dev runtime when integrity, files, or signature are tampered',
+    async () => {
+      const runtime = await loadBuildRuntime()
+      const pluginCopy = path.join(tempRoot, 'cua-plugin')
+      await cp(path.resolve('plugins/cua'), pluginCopy, {
+        recursive: true,
+        filter: (src) => !src.includes(`${path.sep}runtime${path.sep}`) && !src.endsWith(`${path.sep}runtime`)
+      })
+      const env = { ...process.env, DEEPCHAT_CUA_PLUGIN_DIR: pluginCopy }
+      const runtimeDir = path.join(pluginCopy, 'runtime', 'darwin', process.arch)
+      const helperApp = path.join(runtimeDir, runtime.darwinHelperAppDirName)
+      const catalogPath = path.join(runtimeDir, 'tool-catalog.json')
 
-    await stageDarwinRuntime(extractDir, runtimeDir)
+      execFileSync(process.execPath, ['scripts/build-cua-plugin-runtime.mjs', '--dev'], { env })
+      await expect(
+        runtime.validateCachedDarwinDevRuntime({
+          targetPluginDir: pluginCopy,
+          targetArch: process.arch
+        })
+      ).resolves.toMatchObject({ target: `darwin/${process.arch}` })
 
-    const targetApp = path.join(runtimeDir, darwinHelperAppDirName)
-    const targetExecutable = path.join(targetApp, 'Contents', 'MacOS', darwinHelperBinaryName)
-    const plist = await readFile(path.join(targetApp, 'Contents', 'Info.plist'), 'utf8')
+      // Extra unexpected file in runtime must fail validation and trigger rebuild.
+      const extraFile = path.join(runtimeDir, 'unexpected.txt')
+      await writeFile(extraFile, 'tampered')
+      await expect(
+        runtime.validateCachedDarwinDevRuntime({
+          targetPluginDir: pluginCopy,
+          targetArch: process.arch
+        })
+      ).rejects.toThrow(/integrity descriptor mismatch/i)
 
-    await expect(readFile(targetExecutable, 'utf8')).resolves.toBe('driver')
-    await expect(
-      readFile(path.join(targetApp, 'Contents', 'MacOS', 'cua-driver'), 'utf8')
-    ).rejects.toThrow()
-    await expect(
-      readFile(path.join(targetApp, 'Contents', 'MacOS', 'cua-cursor-theme'), 'utf8')
-    ).rejects.toThrow()
-    await expect(
-      readFile(path.join(targetApp, 'Contents', '_CodeSignature', 'CodeResources'), 'utf8')
-    ).rejects.toThrow()
-    await expect(readFile(path.join(targetApp, 'Contents', 'CodeResources'), 'utf8')).rejects.toThrow()
-    expect(plist).toContain(`<string>${darwinHelperBundleIdentifier}</string>`)
-    expect(plist).toContain('<key>CFBundleName</key>\n    <string>DeepChat Computer Use</string>')
-    expect(plist).toContain('<key>CFBundleDisplayName</key>')
-    expect(plist).toContain(`<string>${darwinHelperBinaryName}</string>`)
-  })
+      execFileSync(process.execPath, ['scripts/build-cua-plugin-runtime.mjs', '--dev'], { env })
+      await expect(readFile(extraFile, 'utf8')).rejects.toThrow()
+
+      // Tampered catalog content must fail validation.
+      const originalCatalog = await readFile(catalogPath, 'utf8')
+      await writeFile(catalogPath, `${originalCatalog}\n`)
+      await expect(
+        runtime.validateCachedDarwinDevRuntime({
+          targetPluginDir: pluginCopy,
+          targetArch: process.arch
+        })
+      ).rejects.toThrow(/integrity descriptor mismatch/i)
+      await writeFile(catalogPath, originalCatalog)
+
+      // Stripped signature must fail validation.
+      execFileSync('/usr/bin/codesign', ['--remove-signature', helperApp])
+      await expect(
+        runtime.validateCachedDarwinDevRuntime({
+          targetPluginDir: pluginCopy,
+          targetArch: process.arch
+        })
+      ).rejects.toThrow()
+    },
+    180000
+  )
+
+  it.runIf(process.platform === 'darwin')(
+    'rejects ambiguous keyboard targets, unsafe releases and oversized graphemes',
+    () => {
+      const executable = path.join(tempRoot, 'cua-input-checks')
+      execFileSync('xcrun', [
+        '--sdk', 'macosx', 'swiftc', '-parse-as-library',
+        '-target', `${process.arch === 'arm64' ? 'arm64' : 'x86_64'}-apple-macosx14.0`,
+        'plugins/cua/build/macos/ComputerInput.swift',
+        'plugins/cua/build/macos/ComputerWindow.swift',
+        'plugins/cua/build/macos/ComputerTools.swift',
+        'test/main/scripts/fixtures/CuaInputChecks.swift',
+        '-o', executable
+      ])
+      execFileSync(executable)
+    },
+    90000
+  )
 
   it('stages only the unsigned main Windows driver', async () => {
     const { stageWindowsRuntime } = await loadBuildRuntime()

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { CUA_PLUGIN_ID } from '@shared/types/plugin'
 import { ToolManager, type ComputerUsePreviewObserver } from '@/mcp/toolManager'
@@ -457,6 +457,48 @@ describe('ToolManager', () => {
       'is not owned by a plugin runtime'
     )
   })
+
+  it.each([false, true])(
+    'rechecks the first Computer Use target after startup invalidates the registry (replaced=%s)',
+    async (replaced) => {
+      const serverName = 'cua-driver'
+      const tool = {
+        name: 'check_permissions',
+        description: 'Check permissions',
+        inputSchema: { type: 'object', properties: {}, required: [] }
+      }
+      const client = createClient(serverName, [tool])
+      const servers = createServerManager([])
+      servers.getClient.mockReturnValue(client)
+      const tools = [tool]
+      const manager = createToolManager(
+        createProviderSettings(serverName),
+        servers,
+        { [serverName]: CUA_PLUGIN_ID },
+        {
+          catalogs: [
+            {
+              pluginId: CUA_PLUGIN_ID,
+              serverName,
+              displayName: 'Computer Use',
+              toolCatalog: { version: '1.0.0', tools }
+            }
+          ],
+          ensureRunning: async () => {
+            if (replaced) tools[0] = { ...tool, description: 'Changed tool' }
+            manager.invalidateRegistry()
+          }
+        }
+      )
+      const response = await manager.callTool({
+        id: 'first-call',
+        type: 'function',
+        function: { name: tool.name, arguments: '{}' }
+      })
+      expect(response.isError).toBe(replaced)
+      expect(client.callTool).toHaveBeenCalledTimes(replaced ? 0 : 1)
+    }
+  )
 
   it('fails closed when a catalog runtime becomes unavailable before dispatch', async () => {
     const serverName = 'quarantined-catalog-server'
@@ -941,8 +983,22 @@ describe('ToolManager', () => {
     ])
   })
 
-  it('refreshes PiP after a trusted click without exposing or awaiting the private snapshot', async () => {
-    let snapshotPolicy: 'allow' | 'ask' = 'allow'
+  it.each(['darwin', 'linux'])('keeps trusted click previews private on %s', async (platform) => {
+    const original = Object.getOwnPropertyDescriptor(process, 'platform')!
+    Object.defineProperty(process, 'platform', { ...original, value: platform })
+    onTestFinished(() => {
+      Object.defineProperty(process, 'platform', original)
+    })
+    const mac = platform === 'darwin'
+    let snapshotPolicy: 'allow' | 'ask' | 'deny' = 'allow'
+    const makeClickArgs = (x: number, y: number, extra: Record<string, unknown> = {}) => ({
+      pid: 12,
+      window_id: 34,
+      ...(mac ? { snapshot_id: 's01234567' } : {}),
+      x,
+      y,
+      ...extra
+    })
     vi.spyOn(toolPolicyStore, 'resolvePluginToolPolicy').mockImplementation(
       (_serverId, toolName) => ({
         managed: toolName === 'get_window_state',
@@ -982,8 +1038,18 @@ describe('ToolManager', () => {
       }>()
     ]
     let privateSnapshotIndex = 0
-    client.callTool.mockImplementation((toolName: string) => {
+    client.callTool.mockImplementation((toolName: string, args: Record<string, unknown>) => {
       if (toolName === 'click') {
+        if (args.include_screenshot === true) {
+          return Promise.resolve({
+            content: [
+              { type: 'text', text: 'clicked' },
+              { type: 'image', mimeType: 'image/jpeg', data: 'Y2xpY2s=' }
+            ],
+            structuredContent: createConfirmedCuaClickResult(),
+            isError: false
+          })
+        }
         return Promise.resolve({
           content: 'clicked',
           structuredContent: createConfirmedCuaClickResult(),
@@ -1027,13 +1093,14 @@ describe('ToolManager', () => {
       observer
     )
 
+    const firstClickArgs = makeClickArgs(10, 20)
     const result = await manager.callTool(
       {
         id: 'cua-click-1',
         type: 'function',
         function: {
           name: 'click',
-          arguments: '{"pid":12,"window_id":34,"x":10,"y":20}'
+          arguments: JSON.stringify(firstClickArgs)
         },
         conversationId: 'session-1'
       },
@@ -1050,21 +1117,27 @@ describe('ToolManager', () => {
     expect(client.callTool).toHaveBeenNthCalledWith(
       1,
       'click',
-      {
-        pid: 12,
-        window_id: 34,
-        x: 10,
-        y: 20
-      },
+      firstClickArgs,
       expect.objectContaining({
         toolDefinition: expect.objectContaining({ name: 'click' })
       })
     )
     await vi.waitFor(() => expect(client.callTool).toHaveBeenCalledTimes(2))
-    expect(client.callTool).toHaveBeenNthCalledWith(2, 'get_window_state', {
+    const snapshotArgs = {
       pid: 12,
-      window_id: 34
-    })
+      window_id: 34,
+      ...(mac ? { include_screenshot: true } : {})
+    }
+    if (mac) {
+      const scope = client.callTool.mock.calls[0][2].computerUseScope
+      expect(scope).toMatch(/^[a-f0-9]{64}$/)
+      expect(client.callTool).toHaveBeenNthCalledWith(2, 'get_window_state', snapshotArgs, {
+        computerUseScope: scope,
+        computerUsePreview: true
+      })
+    } else {
+      expect(client.callTool).toHaveBeenNthCalledWith(2, 'get_window_state', snapshotArgs)
+    }
     expect(observer.shouldCaptureAfterClick).toHaveBeenCalledWith(
       expect.objectContaining({
         toolCallId: 'cua-click-1',
@@ -1077,10 +1150,7 @@ describe('ToolManager', () => {
       expect.objectContaining({
         toolCallId: 'cua-click-1:pip-snapshot',
         toolName: 'get_window_state',
-        args: {
-          pid: 12,
-          window_id: 34
-        }
+        args: snapshotArgs
       })
     )
     expect(observer.completed).not.toHaveBeenCalled()
@@ -1127,7 +1197,7 @@ describe('ToolManager', () => {
         type: 'function',
         function: {
           name: 'click',
-          arguments: '{"pid":12,"window_id":34,"x":30,"y":40}'
+          arguments: JSON.stringify(makeClickArgs(30, 40))
         },
         conversationId: 'session-1'
       },
@@ -1146,24 +1216,82 @@ describe('ToolManager', () => {
     )
     expect(publishEvent).toHaveBeenCalledTimes(2)
 
+    // Under 'ask' policy, click without include_screenshot must not invoke get_window_state.
     snapshotPolicy = 'ask'
-    const guardedResult = await manager.callTool(
+    const askResult = await manager.callTool(
       {
         id: 'cua-click-3',
         type: 'function',
         function: {
           name: 'click',
-          arguments: '{"pid":12,"window_id":34,"x":50,"y":60}'
+          arguments: JSON.stringify(makeClickArgs(50, 60))
         },
         conversationId: 'session-1'
       },
       { runId: 'run-1' }
     )
 
-    expect(guardedResult.content).toContain('## CUA action result')
+    expect(askResult.content).toContain('## CUA action result')
     expect(client.callTool).toHaveBeenCalledTimes(5)
     expect(observer.shouldCaptureAfterClick).toHaveBeenCalledTimes(2)
     expect(observer.started).toHaveBeenCalledTimes(2)
+
+    // Under 'ask' policy on macOS, an approved click with include_screenshot reuses its image without calling get_window_state.
+    const reuseResult = await manager.callTool(
+      {
+        id: 'cua-click-4',
+        type: 'function',
+        function: {
+          name: 'click',
+          arguments: JSON.stringify(makeClickArgs(70, 80, { include_screenshot: true }))
+        },
+        conversationId: 'session-1'
+      },
+      { runId: 'run-1' }
+    )
+    expect(reuseResult.content).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: 'text',
+          text: expect.stringContaining('## CUA action result')
+        })
+      ])
+    )
+    expect(client.callTool).toHaveBeenCalledTimes(6)
+    if (mac) {
+      expect(observer.shouldCaptureAfterClick).toHaveBeenCalledTimes(3)
+      expect(observer.started).toHaveBeenCalledTimes(3)
+      expect(observer.completed).toHaveBeenCalledWith(
+        expect.objectContaining({ toolCallId: 'cua-click-4:pip-snapshot' }),
+        expect.objectContaining({
+          content: expect.arrayContaining([
+            { type: 'image', mimeType: 'image/jpeg', data: 'Y2xpY2s=' }
+          ])
+        })
+      )
+    } else {
+      expect(observer.shouldCaptureAfterClick).toHaveBeenCalledTimes(2)
+      expect(observer.started).toHaveBeenCalledTimes(2)
+    }
+
+    // Under 'deny' policy, never capture or emit synthetic preview snapshots even with include_screenshot.
+    snapshotPolicy = 'deny'
+    await manager.callTool(
+      {
+        id: 'cua-click-5',
+        type: 'function',
+        function: {
+          name: 'click',
+          arguments: JSON.stringify(makeClickArgs(90, 100, { include_screenshot: true }))
+        },
+        conversationId: 'session-1'
+      },
+      { runId: 'run-1' }
+    )
+    expect(client.callTool).toHaveBeenCalledTimes(7)
+    expect(observer.started).not.toHaveBeenCalledWith(
+      expect.objectContaining({ toolCallId: 'cua-click-5:pip-snapshot' })
+    )
   })
 
   it('does not privately snapshot failed, invalid-target, or untrusted clicks', async () => {

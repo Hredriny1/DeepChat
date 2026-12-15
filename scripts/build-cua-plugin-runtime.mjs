@@ -16,7 +16,15 @@ import {
 } from './cua-macos-contract.mjs'
 import { signMacHelper } from './sign-cua-helper.mjs'
 import { parseCuaToolCatalog } from './cua-tool-catalog-contract.mjs'
-import { writeCuaRuntimeIntegrityDescriptor } from './package-plugin.mjs'
+import {
+  verifyCuaRuntimeIntegrity,
+  writeCuaRuntimeIntegrityDescriptor
+} from './package-plugin.mjs'
+import {
+  assertCuaEntitlements,
+  assertCuaMachOLoadPaths,
+  inspectCuaHelperBundle
+} from './ci/verify-cua-macos-helper.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const rootDir = process.env.DEEPCHAT_ROOT_DIR
@@ -30,16 +38,12 @@ const vendorRoot = process.env.DEEPCHAT_CUA_VENDOR_ROOT
   : path.join(pluginDir, 'vendor', 'cua-driver')
 const upstreamMetadataPath = path.join(vendorRoot, 'upstream.json')
 const helperBinaryName = 'cua-driver'
-const upstreamDarwinHelperAppDirName = 'CuaDriver.app'
-const upstreamDarwinThemeAuthoringExecutableName = 'cua-cursor-theme'
 export const darwinHelperAppDirName = CUA_DARWIN_HELPER_APP_NAME
 export const darwinHelperBinaryName = CUA_DARWIN_HELPER_EXECUTABLE_NAME
 export const darwinHelperBundleIdentifier = CUA_DARWIN_HELPER_BUNDLE_IDENTIFIER
 const darwinHelperBundleName = 'DeepChat Computer Use'
 
 const targetAssetKeys = {
-  'darwin/arm64': 'darwin-arm64',
-  'darwin/x64': 'darwin-x64',
   'win32/x64': 'windows-x64',
   'win32/arm64': 'windows-arm64',
   'linux/x64': 'linux-x64'
@@ -277,112 +281,50 @@ async function findFirst(root, predicate) {
   return files.find(predicate)
 }
 
-async function findDirectory(root, directoryName) {
-  const entries = await fs.readdir(root, { withFileTypes: true })
-  for (const entry of entries) {
-    const entryPath = path.join(root, entry.name)
-    if (entry.isDirectory() && entry.name === directoryName) {
-      return entryPath
-    }
-    if (entry.isDirectory()) {
-      const nested = await findDirectory(entryPath, directoryName)
-      if (nested) {
-        return nested
-      }
-    }
+export async function buildDarwinRuntime(outputDir, targetArch) {
+  if (process.platform !== 'darwin' || !['arm64', 'x64'].includes(targetArch)) {
+    throw new Error('DeepChat Computer Use requires a macOS build host and arm64 or x64')
   }
-  return undefined
-}
-
-function escapeRegExp(value) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
-
-function escapeXml(value) {
-  return value
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&apos;')
-}
-
-function upsertPlistString(contents, key, value) {
-  const escapedKey = escapeRegExp(key)
-  const nextEntry = `    <key>${key}</key>\n    <string>${escapeXml(value)}</string>`
-  const existingPattern = new RegExp(`(<key>${escapedKey}</key>\\s*)<string>[^<]*</string>`)
-  if (existingPattern.test(contents)) {
-    return contents.replace(existingPattern, `$1<string>${escapeXml(value)}</string>`)
-  }
-
-  const dictCloseIndex = contents.lastIndexOf('</dict>')
-  if (dictCloseIndex === -1) {
-    throw new Error(`CUA macOS helper Info.plist is missing </dict>`)
-  }
-  return `${contents.slice(0, dictCloseIndex)}${nextEntry}\n${contents.slice(dictCloseIndex)}`
-}
-
-export async function rewriteDarwinHelperInfoPlist(appPath) {
-  const infoPlistPath = path.join(appPath, 'Contents', 'Info.plist')
-  let contents = await fs.readFile(infoPlistPath, 'utf8')
-  contents = upsertPlistString(contents, 'CFBundleIdentifier', darwinHelperBundleIdentifier)
-  contents = upsertPlistString(contents, 'CFBundleName', darwinHelperBundleName)
-  contents = upsertPlistString(contents, 'CFBundleDisplayName', darwinHelperBundleName)
-  contents = upsertPlistString(contents, 'CFBundleExecutable', darwinHelperBinaryName)
-  await fs.writeFile(infoPlistPath, contents)
-}
-
-async function renameDarwinHelperExecutable(appPath) {
-  const macOsDir = path.join(appPath, 'Contents', 'MacOS')
-  const upstreamExecutable = path.join(macOsDir, helperBinaryName)
-  const deepchatExecutable = path.join(macOsDir, darwinHelperBinaryName)
-  if (await pathExists(deepchatExecutable)) {
-    await fs.rm(upstreamExecutable, { force: true })
-    return
-  }
-  if (!(await pathExists(upstreamExecutable))) {
-    throw new Error(`CUA macOS archive is missing ${helperBinaryName}`)
-  }
-  await fs.rename(upstreamExecutable, deepchatExecutable)
-}
-
-async function assertDarwinHelperExecutableClosure(appPath) {
-  const macOsDir = path.join(appPath, 'Contents', 'MacOS')
-  const entries = await fs.readdir(macOsDir, { withFileTypes: true })
-  const valid =
-    entries.length === 1 &&
-    entries[0].name === darwinHelperBinaryName &&
-    entries[0].isFile()
-  if (!valid) {
-    throw new Error(
-      `CUA macOS helper Contents/MacOS must contain only the regular file ${darwinHelperBinaryName}; found: ${entries.map((entry) => entry.name).sort().join(', ') || 'none'}`
-    )
-  }
-}
-
-export async function normalizeDarwinHelperBundle(appPath) {
-  await renameDarwinHelperExecutable(appPath)
-  await fs.rm(
-    path.join(appPath, 'Contents', 'MacOS', upstreamDarwinThemeAuthoringExecutableName),
-    { force: true }
-  )
-  await assertDarwinHelperExecutableClosure(appPath)
-  await rewriteDarwinHelperInfoPlist(appPath)
-  await fs.rm(path.join(appPath, 'Contents', '_CodeSignature'), { recursive: true, force: true })
-  await fs.rm(path.join(appPath, 'Contents', 'CodeResources'), { force: true })
-}
-
-export async function stageDarwinRuntime(extractDir, runtimeDir) {
-  const sourceApp = await findDirectory(extractDir, upstreamDarwinHelperAppDirName)
-  if (!sourceApp) {
-    throw new Error(`CUA macOS archive is missing ${upstreamDarwinHelperAppDirName}`)
-  }
-  const targetApp = path.join(runtimeDir, darwinHelperAppDirName)
-  await fs.cp(sourceApp, targetApp, {
-    recursive: true,
-    force: true
-  })
-  await normalizeDarwinHelperBundle(targetApp)
+  const source = path.join(pluginDir, 'build', 'macos')
+  const manifest = JSON.parse(await fs.readFile(path.join(source, 'manifest.json'), 'utf8'))
+  const version = manifest.runtime.adapterContract.driverVersion
+  const contents = path.join(outputDir, darwinHelperAppDirName, 'Contents')
+  const binary = path.join(contents, 'MacOS', darwinHelperBinaryName)
+  const arch = targetArch === 'x64' ? 'x86_64' : targetArch
+  const sources = (await fs.readdir(source))
+    .filter((name) => name.endsWith('.swift'))
+    .sort()
+    .map((name) => path.join(source, name))
+  await fs.mkdir(path.dirname(binary), { recursive: true })
+  run('xcrun', [
+    '--sdk',
+    'macosx',
+    'swiftc',
+    '-O',
+    '-parse-as-library',
+    '-target',
+    `${arch}-apple-macosx14.0`,
+    ...sources,
+    '-o',
+    binary
+  ])
+  await fs.writeFile(path.join(contents, 'Info.plist'), `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+  <dict>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleName</key><string>${darwinHelperBundleName}</string>
+    <key>CFBundleDisplayName</key><string>${darwinHelperBundleName}</string>
+    <key>CFBundleIdentifier</key><string>${darwinHelperBundleIdentifier}</string>
+    <key>CFBundleExecutable</key><string>${darwinHelperBinaryName}</string>
+    <key>CFBundleShortVersionString</key><string>${version}</string>
+    <key>CFBundleVersion</key><string>${version}</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>LSUIElement</key><true/>
+  </dict>
+</plist>
+`)
+  return version
 }
 
 export async function stageWindowsRuntime(extractDir, runtimeDir) {
@@ -413,7 +355,12 @@ async function stageRuntime(targetPlatform, targetArch, extractDir) {
   await fs.mkdir(runtimeDir, { recursive: true })
 
   if (targetPlatform === 'darwin') {
-    await stageDarwinRuntime(extractDir, runtimeDir)
+    await fs.rm(`${runtimeDir}.dev.sha256`, { force: true })
+    await fs.cp(
+      path.join(extractDir, darwinHelperAppDirName),
+      path.join(runtimeDir, darwinHelperAppDirName),
+      { recursive: true }
+    )
   } else if (targetPlatform === 'win32') {
     await stageWindowsRuntime(extractDir, runtimeDir)
   } else if (targetPlatform === 'linux') {
@@ -689,8 +636,121 @@ async function signDarwinHelper(runtimeDir, targetPlatform, packagePurpose) {
   })
 }
 
+async function darwinDevFingerprint() {
+  const inputs = [
+    fileURLToPath(import.meta.url),
+    ...[
+      'sign-cua-helper.mjs',
+      'cua-macos-contract.mjs',
+      'cua-tool-catalog-contract.mjs',
+      'package-plugin.mjs',
+      'macos-release-contract.mjs',
+      'ci/package-contract.mjs',
+      'ci/verify-cua-macos-helper.mjs'
+    ].map((name) => path.join(__dirname, name)),
+    path.join(pluginDir, 'plugin.json'),
+    path.join(pluginDir, 'build/entitlements.plist'),
+    ...(await collectFiles(path.join(pluginDir, 'build/macos'))).sort()
+  ]
+  const hash = createHash('sha256')
+  for (const file of inputs) {
+    hash.update(path.relative(rootDir, file)).update('\0')
+    hash.update(createHash('sha256').update(await fs.readFile(file)).digest())
+  }
+  return hash.digest('hex')
+}
+
+function verifyDarwinCodesignContract(helperAppPath, macosContract) {
+  execFileSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', '--verbose=2', helperAppPath], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe']
+  })
+  const display = spawnSync('/usr/bin/codesign', ['--display', '--verbose=4', helperAppPath], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe']
+  })
+  if (display.status !== 0) {
+    throw new Error(
+      `codesign --display failed for ${helperAppPath}: ${(display.stderr || display.stdout || '').trim()}`
+    )
+  }
+  const output = `${display.stdout ?? ''}\n${display.stderr ?? ''}`
+  const identifierMatch = output.match(/^Identifier=(.+)$/m)
+  if (!identifierMatch || identifierMatch[1].trim() !== macosContract.bundleIdentifier) {
+    throw new Error(
+      `Unexpected helper bundle identifier in codesign output: ${identifierMatch?.[1]?.trim() ?? 'missing'}`
+    )
+  }
+  if (!/^CodeDirectory\b.*\bflags=.*\([^)]*\bruntime\b[^)]*\)/m.test(output)) {
+    throw new Error(`Helper signature is missing hardened runtime flag: ${helperAppPath}`)
+  }
+  if (macosContract.signatureType === 'ad-hoc') {
+    if (!/^Signature=adhoc$/m.test(output)) {
+      throw new Error(`Expected ad-hoc signature for dev helper: ${helperAppPath}`)
+    }
+  } else {
+    const teamMatch = output.match(/^TeamIdentifier=(.+)$/m)
+    if (!teamMatch || teamMatch[1].trim() !== macosContract.teamId) {
+      throw new Error(
+        `Unexpected helper TeamIdentifier in codesign output: ${teamMatch?.[1]?.trim() ?? 'missing'}`
+      )
+    }
+  }
+}
+
+export async function validateCachedDarwinDevRuntime({
+  targetPluginDir = pluginDir,
+  targetArch = process.arch,
+  purpose = 'verification'
+} = {}) {
+  const descriptor = verifyCuaRuntimeIntegrity(targetPluginDir, {
+    targetPlatform: 'darwin',
+    targetArch,
+    purpose
+  })
+  const runtimeDir = path.join(targetPluginDir, 'runtime', 'darwin', targetArch)
+  const executable = path.join(runtimeDir, executableByTarget.darwin)
+  validateDarwinArchitecture(executable, 'darwin', targetArch)
+  const helperAppPath = path.join(runtimeDir, CUA_DARWIN_HELPER_APP_NAME)
+  if (process.platform === 'darwin') {
+    verifyDarwinCodesignContract(helperAppPath, descriptor.macos)
+    const { entitlements, inspections } = await inspectCuaHelperBundle(helperAppPath)
+    assertCuaEntitlements(entitlements)
+    assertCuaMachOLoadPaths(inspections)
+  }
+  return descriptor
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2))
+  let devFingerprint
+  if (args.has('dev')) {
+    if (process.platform !== 'darwin') return
+    // Source installs read the local runtime directly. A fresh checkout has no
+    // executable or catalog, and switching branches can leave the old driver here.
+    const runtime = path.join(pluginDir, 'runtime', 'darwin', process.arch)
+    devFingerprint = await darwinDevFingerprint()
+    const cached = await fs.readFile(`${runtime}.dev.sha256`, 'utf8').catch(() => null)
+    if (cached === devFingerprint) {
+      try {
+        await validateCachedDarwinDevRuntime({
+          targetPluginDir: pluginDir,
+          targetArch: process.arch,
+          purpose: 'verification'
+        })
+        return
+      } catch (error) {
+        console.warn(
+          `Cached CUA dev runtime failed verification, rebuilding: ${
+            error instanceof Error ? error.message : String(error)
+          }`
+        )
+      }
+    }
+    args.set('platform', 'darwin')
+    args.set('arch', process.arch)
+    args.set('purpose', 'verification')
+  }
   const targetPlatform = String(
     args.get('platform') ?? process.env.TARGET_PLATFORM ?? process.platform
   ).toLowerCase()
@@ -698,37 +758,39 @@ async function main() {
     args.get('arch') ?? process.env.TARGET_ARCH ?? process.arch
   ).toLowerCase()
   const packagePurpose = args.get('purpose')
-  const metadata = await readUpstreamMetadata()
-  const target = getTarget(targetPlatform, targetArch, metadata)
   if (!canRunTarget(targetPlatform, targetArch)) {
     throw new Error(
       `CUA MCP tool catalog must be generated on its native target; host is ${process.platform}/${process.arch}, target is ${targetPlatform}/${targetArch}`
     )
   }
-  const cacheDir = process.env.DEEPCHAT_CUA_DOWNLOAD_CACHE
-    ? path.resolve(process.env.DEEPCHAT_CUA_DOWNLOAD_CACHE)
-    : path.join(os.tmpdir(), 'deepchat-cua-driver-cache', metadata.tag)
-  const workRoot = path.join(
-    os.tmpdir(),
-    'deepchat-cua-plugin-build',
-    `${metadata.tag}-${targetPlatform}-${targetArch}-${process.pid}`
-  )
+  const workRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'deepchat-cua-plugin-'))
   const extractDir = path.join(workRoot, 'extract')
-  const assetPath = path.join(cacheDir, target.assetName)
-  const checksumsPath = path.join(cacheDir, metadata.checksumsAsset)
-
   let buildError
   try {
-    await downloadFile(downloadUrl(metadata, metadata.checksumsAsset), checksumsPath)
-    await verifyPinnedChecksum(
-      checksumsPath,
-      metadata.checksumsSha256,
-      metadata.checksumsAsset
-    )
-    await downloadFile(downloadUrl(metadata, target.assetName), assetPath)
-    await verifyPinnedChecksum(assetPath, metadata.assets[target.assetKey].sha256, target.assetName)
-    await verifyChecksum(checksumsPath, assetPath, target.assetName)
-    await extractArchive(assetPath, extractDir)
+    let version
+    if (targetPlatform === 'darwin') {
+      version = await buildDarwinRuntime(extractDir, targetArch)
+    } else {
+      const metadata = await readUpstreamMetadata()
+      const target = getTarget(targetPlatform, targetArch, metadata)
+      version = metadata.version
+      const cacheDir = process.env.DEEPCHAT_CUA_DOWNLOAD_CACHE
+        ? path.resolve(process.env.DEEPCHAT_CUA_DOWNLOAD_CACHE)
+        : path.join(os.tmpdir(), 'deepchat-cua-driver-cache', metadata.tag)
+      const assetPath = path.join(cacheDir, target.assetName)
+      const checksumsPath = path.join(cacheDir, metadata.checksumsAsset)
+
+      await downloadFile(downloadUrl(metadata, metadata.checksumsAsset), checksumsPath)
+      await verifyPinnedChecksum(
+        checksumsPath,
+        metadata.checksumsSha256,
+        metadata.checksumsAsset
+      )
+      await downloadFile(downloadUrl(metadata, target.assetName), assetPath)
+      await verifyPinnedChecksum(assetPath, metadata.assets[target.assetKey].sha256, target.assetName)
+      await verifyChecksum(checksumsPath, assetPath, target.assetName)
+      await extractArchive(assetPath, extractDir)
+    }
 
     const { runtimeDir, executable } = await stageRuntime(targetPlatform, targetArch, extractDir)
     validateDarwinArchitecture(executable, targetPlatform, targetArch)
@@ -740,7 +802,7 @@ async function main() {
     await generateCuaToolCatalog(
       executable,
       path.join(runtimeDir, 'tool-catalog.json'),
-      metadata.version
+      version
     )
     const stat = await fs.stat(executable)
     if (stat.size === 0) {
@@ -751,12 +813,14 @@ async function main() {
       targetArch,
       purpose: signingResult?.purpose ?? packagePurpose
     })
+    // Keep dev bookkeeping outside the runtime's exact integrity file set.
+    if (devFingerprint) await fs.writeFile(`${runtimeDir}.dev.sha256`, devFingerprint)
     console.log(
       `Generated CUA runtime integrity descriptor: ${path.relative(rootDir, descriptorPath)}`
     )
 
     const relativeRuntimePath = path.relative(rootDir, runtimeDir)
-    console.log(`CUA Driver ${metadata.tag} staged at ${relativeRuntimePath}`)
+    console.log(`Computer Use ${version} staged at ${relativeRuntimePath}`)
   } catch (error) {
     buildError = error
   }
